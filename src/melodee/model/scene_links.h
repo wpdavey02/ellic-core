@@ -13,6 +13,7 @@
 // gets copies of its patterns.
 // A scene keeps each track's mute too (Track::scene_mutes): where it keeps a pattern or off for a track, launching it
 // sets the track's mute to the one kept. A mute set by hand is kept in the scene in hand (keep_mute).
+// With a pattern it keeps the patterns stacked on it (Track::SceneStacks, model/PatternStack.h).
 namespace melodee {
 
 constexpr uint8_t scene_off = 255;              // Track::in_scene: the track stops
@@ -51,6 +52,11 @@ inline int scene_now(const Project& project, unsigned t, uint32_t stopped) {
     return track.off || (stopped >> (t % track_count) & 1) ? scene_stops : int(track.pattern % pattern_count);
 }
 
+// Scene n keeps the patterns stacked on the track now, with its `target`; none where it keeps no pattern.
+inline void KeepStack(Track& KeptTrack, unsigned SceneIndex, int Target) {
+    KeptTrack.SceneStacks[SceneIndex % pattern_count] = Target >= 0 ? KeptTrack.StackedPatterns : PatternStack {};
+}
+
 // A pick kept in scene n: `target` (a pattern or scene_stops) for track t, after every other used track the scene
 // keeps nothing for has been given what it is on now. Each keeps its mute as it is now. True when the scene kept
 // nothing before.
@@ -61,9 +67,11 @@ inline bool keep_pick(Project& project, unsigned n, unsigned t, int target, uint
         auto& track = project.tracks[k];
         if (k == t || !track.used() || track.in_scene[n]) continue;
         track.in_scene[n] = scene_value(scene_now(project, k, stopped));
+        KeepStack(track, n, scene_now(project, k, stopped));
         set_scene_muted(track, n, track.mix.mute);
     }
     project.tracks[t].in_scene[n] = scene_value(target);
+    KeepStack(project.tracks[t], n, target);
     set_scene_muted(project.tracks[t], n, project.tracks[t].mix.mute);
     return first;
 }
@@ -86,6 +94,7 @@ inline unsigned keep_all(Project& project, unsigned n, uint32_t stopped) {
         auto& track = project.tracks[k];
         if (!track.used()) continue;
         track.in_scene[n] = scene_value(scene_now(project, k, stopped));
+        KeepStack(track, n, scene_now(project, k, stopped));
         set_scene_muted(track, n, track.mix.mute);
         ++count;
     }
@@ -94,7 +103,7 @@ inline unsigned keep_all(Project& project, unsigned n, uint32_t stopped) {
 
 // Scene n keeps nothing again (ERASE on Sequences).
 inline void forget_scene(Project& project, unsigned n) {
-    for (auto& track : project.tracks) { track.in_scene[n % pattern_count] = 0; set_scene_muted(track, n, false); }
+    for (auto& track : project.tracks) { track.in_scene[n % pattern_count] = 0; track.SceneStacks[n % pattern_count] = {}; set_scene_muted(track, n, false); }
 }
 
 // The mutes scene n sets as it launches: `set` the tracks (a bit each) it keeps a pattern or off for, `muted` those of
@@ -134,6 +143,7 @@ inline void keep_columns(Project& project, const PatternBank& bank) {
             kept = project.tracks[t].used() && !bank.at[t][n].empty();
         for (auto& track : project.tracks) {
             track.in_scene[n] = kept && track.used() ? uint8_t(n + 1) : uint8_t(0);
+            track.SceneStacks[n] = {};
             set_scene_muted(track, n, track.in_scene[n] && track.mix.mute); // as the track was saved
         }
     }
@@ -153,7 +163,7 @@ inline unsigned scene_with(const Project& project, const PatternBank& bank, unsi
 inline unsigned scenes_keeping(const Track& track, unsigned p, unsigned* out, unsigned most) {
     unsigned count = 0;
     for (unsigned n = 0; n < pattern_count; ++n)
-        if (track.in_scene[n] == p % pattern_count + 1) { if (count < most) out[count] = n; ++count; }
+        if (track.in_scene[n] == p % pattern_count + 1 || StackContains(track.SceneStacks[n], p)) { if (count < most) out[count] = n; ++count; }
     return count;
 }
 
@@ -170,9 +180,9 @@ inline int free_pattern(const Project& project, const PatternBank& bank, unsigne
     const auto& track = project.tracks[t];
     for (unsigned k = 1; k < pattern_count; ++k) {
         const unsigned p = (from + k) % pattern_count;
-        if (p == track.pattern % pattern_count || !blank_pattern(bank.at[t][p])) continue;
+        if (p == track.pattern % pattern_count || StackContains(track.StackedPatterns, p) || !blank_pattern(bank.at[t][p])) continue;
         bool taken = false;
-        for (unsigned n = 0; n < pattern_count && !taken; ++n) taken = n != but && track.in_scene[n] == p + 1;
+        for (unsigned n = 0; n < pattern_count && !taken; ++n) taken = n != but && (track.in_scene[n] == p + 1 || StackContains(track.SceneStacks[n], p));
         for (unsigned c = 0; c < track.chain_count && c < max_chain && !taken; ++c) taken = track.chain[c] % pattern_count == p;
         for (unsigned c = 0; c < project.song.count && !taken; ++c) taken = project.song.clips[c].track == t && project.song.clips[c].pattern == p;
         if (!taken) return int(p);
@@ -184,6 +194,20 @@ inline int free_pattern(const Project& project, const PatternBank& bank, unsigne
 struct PatternCopy {
     uint8_t track = 0, from = 0, into = 0;
 };
+
+// free_pattern(), past the patterns `Copies` already fill on the track; -1 when there is none.
+inline int FreePatternForCopy(const Project& SourceProject, const PatternBank& Bank, unsigned TrackIndex, unsigned From, unsigned ButScene,
+                              const std::vector<PatternCopy>& Copies) {
+    int Candidate = int(From % pattern_count);
+    for (unsigned Attempt = 0; Attempt < pattern_count; ++Attempt) {
+        Candidate = free_pattern(SourceProject, Bank, TrackIndex, unsigned(Candidate), ButScene);
+        if (Candidate < 0) return -1;
+        bool Filled = false;
+        for (const auto& Copy : Copies) Filled |= Copy.track == TrackIndex && int(Copy.into) == Candidate;
+        if (!Filled) return Candidate;
+    }
+    return -1;
+}
 
 // SHIFT + ERASE on Sequences: scene `to` becomes a copy of scene `from`, its name, tempo and colour, what it keeps for
 // each track and the mutes. Each pattern it keeps goes to a copy in the track's free_pattern(), listed in `copies` for
@@ -199,7 +223,7 @@ inline unsigned copy_scene_links(Project& project, const PatternBank& bank, unsi
         uint8_t value = track.in_scene[from];
         const int target = scene_target(track, from);
         if (track.used() && target >= 0) {
-            const int into = free_pattern(project, bank, t, unsigned(target), to);
+            const int into = FreePatternForCopy(project, bank, t, unsigned(target), to, copies);
             if (into >= 0) {
                 copies.push_back({uint8_t(t), uint8_t(target), uint8_t(into)});
                 value = scene_value(into);
@@ -207,6 +231,19 @@ inline unsigned copy_scene_links(Project& project, const PatternBank& bank, unsi
                 ++shared;
             }
         }
+        PatternStack CopiedStack {}; // the patterns stacked on it, each into a copy of its own too
+        bool StackShared = false;
+        for (auto Value : track.SceneStacks[from]) {
+            if (!Value || !track.used()) continue;
+            const unsigned Source = Value - 1u;
+            const int Into = FreePatternForCopy(project, bank, t, Source, to, copies);
+            if (Into >= 0) copies.push_back({uint8_t(t), uint8_t(Source), uint8_t(Into)});
+            else StackShared = true;
+            AddToStack(CopiedStack, Into >= 0 ? unsigned(Into) : Source);
+        }
+        if (StackShared && value == track.in_scene[from]) StackShared = false; // the track is counted already
+        shared += StackShared;
+        track.SceneStacks[to] = CopiedStack;
         track.in_scene[to] = value;
         set_scene_muted(track, to, scene_muted(track, from));
     }

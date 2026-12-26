@@ -33,6 +33,7 @@ inline unsigned chord_notes(const Project& project, const Track& track, unsigned
     std::array<uint8_t, 12> major {};
     unsigned major_count = count == 12 ? scale_degrees(0, major) : 0;
     auto degree = [&](unsigned step) {
+        if (track.layout == PadLayout::MajorPairs) return base + MajorScaleSemitones(MajorPairsStep(pad) + step); // in the root's major scale
         if (major_count) return base + int(pad) + 12 * int(step / major_count) + major[step % major_count];
         unsigned i = pad + step;
         return base + 12 * int(i / count) + degrees[i % count];

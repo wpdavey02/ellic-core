@@ -37,7 +37,7 @@ inline const char* note_letter(unsigned pitch_class) {
 inline std::string note_name(int key) { return key < 0 ? std::string("-") : std::string(note_letter(unsigned(key) % 12)) + std::to_string(key / 12 - 1); }
 
 inline const char* layout_name(PadLayout layout) {
-    static const char* names[] {"Scale", "Chromatic", "Chords", "16 Levels", "Drums", "Prog"};
+    static const char* names[] {"Scale", "Chromatic", "Chords", "16 Levels", "Drums", "Prog", "Major Pairs"};
     return names[unsigned(layout) % unsigned(PadLayout::Count)];
 }
 
@@ -112,6 +112,24 @@ inline unsigned prog_keys(const Track& track, unsigned index, std::array<int, no
 // The progression's key as K1 shows it: the file's root moved by prog_shift.
 inline unsigned prog_key(const Track& track) { return unsigned((int(track.prog.root) + track.prog_shift) % 12 + 12) % 12; }
 
+// Major Pairs: the root's major scale, whatever the project's scale. Two notes a row up the left half of the pads (the
+// root to its octave), then on up the right half from that octave, so the top right pad is two octaves up:
+//   R6 R7 R13 R14
+//   R4 R5 R11 R12
+//   R2 R3 R9  R10
+//   R0 R1 R7  R8
+// The scale step pad 0..15 plays, the root step 0.
+constexpr unsigned MajorScaleSteps = 7;
+constexpr unsigned MajorPairsStep(unsigned Pad) {
+    Pad %= 16;
+    return 2 * (Pad / 4) + Pad % 2 + (Pad % 4 >= 2 ? MajorScaleSteps : 0);
+}
+// The semitones a major scale's step is above its root.
+constexpr int MajorScaleSemitones(unsigned Step) {
+    constexpr int Semitones[MajorScaleSteps] {0, 2, 4, 5, 7, 9, 11};
+    return 12 * int(Step / MajorScaleSteps) + Semitones[Step % MajorScaleSteps];
+}
+
 // The key pad 0..15 (pad 1 bottom left) plays on a track, and whether it is
 // a root. 16 Levels plays the track's last note on every pad.
 struct PadNote { int key; bool root; };
@@ -121,6 +139,7 @@ inline PadNote pad_note(const Project& project, const Track& track, unsigned pad
     case PadLayout::Chromatic: return {base + int(pad), pad % 12 == 0};
     case PadLayout::Levels: return {track.last_note, false};
     case PadLayout::Drums: return {drum_key(track, pad), false};
+    case PadLayout::MajorPairs: return {base + MajorScaleSemitones(MajorPairsStep(pad)), MajorPairsStep(pad) % MajorScaleSteps == 0};
     case PadLayout::Prog: { // the chord's lowest key; an empty pad: none (-1)
         std::array<int, notes_per_step> keys {};
         unsigned index = prog_index(track, pad);

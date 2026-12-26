@@ -870,6 +870,23 @@ std::vector<uint8_t> save_project(const Project& project, const PatternBank& pat
         }
         w.end(at);
     }
+    for (unsigned TrackIndex = 0; TrackIndex < track_count; ++TrackIndex) { // stacked patterns (model/PatternStack.h): now, and in each scene
+        const auto& StackTrack = project.tracks[TrackIndex];
+        unsigned SceneCount = 0;
+        for (const auto& Stack : StackTrack.SceneStacks) SceneCount += StackedPatternCount(Stack) != 0;
+        if (!SceneCount && !StackedPatternCount(StackTrack.StackedPatterns)) continue;
+        at = w.begin("STAK");
+        w.u8(1); // the section's version
+        w.u8(uint8_t(TrackIndex)); w.u8(uint8_t(MaximumStackedPatterns));
+        for (auto Value : StackTrack.StackedPatterns) w.u8(Value);
+        w.u8(uint8_t(SceneCount));
+        for (unsigned SceneIndex = 0; SceneIndex < pattern_count; ++SceneIndex) {
+            if (!StackedPatternCount(StackTrack.SceneStacks[SceneIndex])) continue;
+            w.u8(uint8_t(SceneIndex));
+            for (auto Value : StackTrack.SceneStacks[SceneIndex]) w.u8(Value);
+        }
+        w.end(at);
+    }
     for (unsigned t = 0; t < track_count; ++t) { // a MIDI track (docs/MIDI_TRACKS.md): its port and channel are in TRAK's params
         if (project.tracks[t].engine != EngineKind::Midi) continue;
         at = w.begin("MIDT");
@@ -1591,6 +1608,26 @@ std::string load_project(const std::vector<uint8_t>& data, Project& target, Patt
                     for (auto& b : bits) for (unsigned n = 0; n < 8; ++n) b |= uint64_t(r.u8()) << (8 * n);
                     if (r.ok && t < track_count) project->tracks[t].scene_mutes = bits;
                 }
+            }
+        } else if (name == "STAK") { // stacked patterns; without it none
+            const unsigned Version = r.u8(), TrackIndex = r.u8(), Places = r.u8();
+            auto ReadStack = [&] {
+                PatternStack Stack {};
+                for (unsigned Place = 0; Place < Places && r.ok; ++Place) {
+                    const unsigned Value = r.u8();
+                    if (r.ok && Value && Value <= pattern_count) AddToStack(Stack, Value - 1);
+                }
+                return Stack;
+            };
+            const PatternStack Now = ReadStack();
+            const unsigned SceneCount = r.u8();
+            if (!r.ok || Version != 1 || TrackIndex >= track_count) continue;
+            auto& StackTrack = project->tracks[TrackIndex];
+            StackTrack.StackedPatterns = Now;
+            for (unsigned Listed = 0; Listed < SceneCount && r.ok; ++Listed) {
+                const unsigned SceneIndex = r.u8();
+                const PatternStack Kept = ReadStack();
+                if (r.ok && SceneIndex < pattern_count) StackTrack.SceneStacks[SceneIndex] = Kept;
             }
         } else if (name == "PROG") { // the Prog layout's progression; without it none
             unsigned t = r.u8(), version = r.u8();

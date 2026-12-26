@@ -435,6 +435,7 @@ void EngineHost::load_track(unsigned t, const Track& track) {
     slot.pattern = track.pattern;
     slot.off = track.off; slot.off_queued = false; // sequence links: silent from the next Play
     patterns_now[t].store(slot.pattern, std::memory_order_relaxed);
+    SetStack(t, track.StackedPatterns, slot.start);
     for (unsigned k = 0; k < max_slots; ++k) {
         const auto& s = track.fx.slots[k];
         fx[t][k].set_kind(EffectKind(s.kind), pool, false); // worked out once, with its values
@@ -1075,6 +1076,9 @@ void EngineHost::apply(const Command& c) {
         patterns_now[c.track % track_count].store(slot.pattern, std::memory_order_relaxed);
         if (!running && slot.kind == EngineKind::Midi) midi_program(c.track % track_count, frame_now, false); // roadmap P4: its own program
         break;
+    case Type::Stack:
+        ChangeStack(c.track % track_count, unsigned(c.value) % pattern_count, UnpackStack(uint64_t(c.position) | uint64_t(c.micros) << 32), c.index != 0);
+        break;
     case Type::SongClip: if (c.index < song_clips) song.clips[c.index] = c.clip; break;
     case Type::SongCount: song.count = uint16_t(std::clamp<int>(c.value, 0, song_clips)); break;
     case Type::SongLoop: song.loop_start = c.index; song.loop_end = uint16_t(c.value); break;
@@ -1139,6 +1143,11 @@ void EngineHost::apply(const Command& c) {
             if (s.queued != 255) { s.pattern = s.queued; s.queued = 255; s.off = false; } // a launch ends off
             s.start = 0; s.clip = -1; s.silent = song_mode || s.off; // off (sequence links): until a launch
         }
+        for (unsigned TrackIndex = 0; TrackIndex < track_count; ++TrackIndex) { // stacked patterns: from the top with the main one
+            if (slots[TrackIndex].StackIsQueued) SetStack(TrackIndex, slots[TrackIndex].QueuedStack, 0);
+            for (auto& Layer : slots[TrackIndex].StackLayers) { const uint8_t Kept = Layer.Pattern; Layer = {}; Layer.Pattern = Kept; }
+            PublishStack(TrackIndex); // none in the song
+        }
         in_song.store(song_mode, std::memory_order_relaxed);
         {
             uint32_t off = 0;
@@ -1178,6 +1187,8 @@ void EngineHost::apply(const Command& c) {
             for (auto& skip : slots[t].skips) skip.key = -1;
             if (slots[t].queued != 255) { slots[t].pattern = slots[t].queued; slots[t].queued = 255; slots[t].off = false; } // a launch ends off
             if (slots[t].off_queued) { slots[t].off = true; slots[t].off_queued = false; } // off waiting for its bar
+            if (slots[t].StackIsQueued) SetStack(t, slots[t].QueuedStack, 0);
+            PublishStack(t); // the song is over: the patterns' stacks again
             slots[t].silent = false; slots[t].clip = -1;
             slots[t].follow_do = 0; // roadmap P5
             patterns_now[t].store(slots[t].pattern, std::memory_order_relaxed);
@@ -1186,6 +1197,7 @@ void EngineHost::apply(const Command& c) {
         for (auto& s : slots) {
             for (auto& off : s.offs) if (off.key >= 0 && s.engine) { s.engine->note_off(off.key); off.key = -1; }
             s.held = {};
+            for (auto& Layer : s.StackLayers) Layer.HeldNote = {};
             s.print.release(dsp::sample_rate()); s.print_on = false; // freeze plan F2b: a Ring print's tail rings on
         }
         freeze_at_bar(); // stopped: no bar to wait for
@@ -1945,7 +1957,7 @@ void EngineHost::restore(Slot& slot) {
 void EngineHost::play_motion(unsigned t, Slot& slot, const Pattern& pattern, uint32_t from, uint32_t to, bool top) {
     const uint32_t at = from; // a tick of a directed track plays [from, to) of its pattern (directed())
     if (top) restore(slot);
-    if (slot.locks_on)
+    if (slot.locks_on && !PlayingLayer) // counted once a tick, with the main pattern
         for (auto& l : slot.locks) {
             if (l.param < 0 || --l.left > 0) continue;
             unsigned param = unsigned(l.param), pad = l.pad;
@@ -2124,12 +2136,14 @@ void EngineHost::bar_start() {
     if (!song_mode) {
         for (unsigned t = 0; t < track_count; ++t) {
             auto& slot = slots[t];
+            if (slot.StackIsQueued) StartQueuedStack(t, slot); // stacked patterns: before the main one changes
             if (slot.off_queued) { slot.off_queued = false; slot.off = true; stop_track(t); continue; } // off (sequence links)
             if (slot.queued == 255) continue;
             // A MIDI track that read this launch ahead (play_ahead()) sent these already, ahead of the notes it sent.
             const bool sent = slot.kind == EngineKind::Midi && slot.ahead_bar == tick_now && slot.ahead_queued == slot.queued;
             if (slot.kind == EngineKind::Midi && slot.queued != slot.pattern && !sent) midi_all_off(t, early_frame(t)); // the old pattern's notes end
             slot.pattern = slot.queued; slot.queued = 255; slot.start = tick_now;
+            slot.MotionGoesBack = true;
             drop_kept(t); // pad-fx C: the old pattern's punches end here
             if (slot.kind == EngineKind::Midi && !sent) midi_program(t, early_frame(t), false); // roadmap P4: a pattern's own program, ahead of its notes
             patterns_now[t].store(slot.pattern, std::memory_order_relaxed);
@@ -2163,6 +2177,7 @@ void EngineHost::stop_track(unsigned t) {
     auto& slot = slots[t % track_count];
     for (auto& off : slot.offs) if (off.key >= 0) { engine_note_off(slot, off.key); off.key = -1; }
     slot.held = {};
+    for (auto& Layer : slot.StackLayers) Layer.HeldNote = {};
     if (slot.kind == EngineKind::Midi) midi_all_off(t % track_count, frame_now + block_at);
     slot.silent = true;
     slot.follow_do = 0;
@@ -2200,6 +2215,7 @@ void EngineHost::follow(unsigned t) {
     if (to < 0) { stop_track(t); return; } // STOP
     if (slot.kind == EngineKind::Midi && unsigned(to) != slot.pattern) midi_all_off(t, early_frame(t)); // as a launch
     slot.pattern = uint8_t(to); slot.start = tick_now;
+    slot.MotionGoesBack = true;
     drop_kept(t); // pad-fx C: the old pattern's punches end here
     if (slot.kind == EngineKind::Midi) midi_program(t, early_frame(t), false);
     patterns_now[t].store(slot.pattern, std::memory_order_relaxed);
@@ -3094,7 +3110,12 @@ void EngineHost::tick() {
         // Its print plays the notes: they go out by MIDI alone (freeze plan F2d: a deep freeze's engine never hears them).
         const bool seq = sound && !slot.print_on && !(slot.freeze && slot.freeze->deep);
         if (slot.kind == EngineKind::Midi) play_ahead(t, slot, seq); // a MIDI track early by its DELAY
-        else play_tick_notes(t, slot, tick_now, slot.pattern, slot.start, seq);
+        else {
+            play_tick_notes(t, slot, tick_now, slot.pattern, slot.start, seq);
+            // The patterns stacked on it. A frozen track's print has the main one alone: they play on its engine, woken as a
+            // hand's note wakes it (a deep freeze has none).
+            PlayStackedNotes(t, slot, tick_now, slot.pattern, sound && !(slot.freeze && slot.freeze->deep));
+        }
     }
     { // pad-fx C, after this tick's punches are due (one may carry on from the same punch ending here): a kept punch's
       // length; a live punch wins while it sounds, the kept ones back for the rest of theirs after
@@ -3126,7 +3147,11 @@ void EngineHost::play_tick_notes(unsigned t, Slot& slot, uint32_t at_tick, unsig
     if (edit_loop(t, length, from, span)) { at = from + elapsed % span; pass = elapsed / span; end = from + span; base = slot.loop_from; } // its bars over and over
     // The ticks this one plays: itself, or with a direction (model/step_order.h) its place in the step the order puts here.
     const DirectedTick here = directed(t, pattern, at, end, base, pass);
-    if (slot.engine && (at == 0 || !pattern.motion.empty() || slot.locks_on)) play_motion(t, slot, pattern, here.from, here.to, at == 0);
+    // The lanes go back to the track's own as the pattern comes round. With Motion in a stacked pattern, which may be in
+    // the middle of its loop, only when the patterns change; and a stacked pattern coming round moves none back.
+    const bool MotionStarts = !PlayingLayer && (slot.MotionGoesBack || (at == 0 && !StackHasMotion(t, slot)));
+    if (!PlayingLayer) slot.MotionGoesBack = false;
+    if (slot.engine && (MotionStarts || !pattern.motion.empty() || (slot.locks_on && !PlayingLayer))) play_motion(t, slot, pattern, here.from, here.to, MotionStarts);
     const auto& events = pattern.events;
     Slot::Held holding; // this tick's own Slide or Tie, for the notes of a later one
     bool lanes = !pattern.lanes.empty();
@@ -3141,6 +3166,114 @@ void EngineHost::play_tick_notes(unsigned t, Slot& slot, uint32_t at_tick, unsig
             if (events[n].key == l.key) play_event(t, slot, pattern, n, events[n].tick, loop, lane_pass, seq, holding);
     }
     if (holding.key >= 0) slot.held = holding;
+}
+
+// --- Stacked patterns (model/PatternStack.h) ---
+
+void EngineHost::PublishStack(unsigned TrackIndex) {
+    PatternStack Playing {};
+    if (!song_mode)
+        for (const auto& Layer : slots[TrackIndex].StackLayers) if (Layer.Pattern != 255) AddToStack(Playing, Layer.Pattern);
+    StacksNow[TrackIndex].store(PackStack(Playing), std::memory_order_relaxed);
+}
+
+bool EngineHost::StackHasMotion(unsigned TrackIndex, const Slot& TrackSlot) const {
+    if (song_mode) return false;
+    for (const auto& Layer : TrackSlot.StackLayers)
+        if (Layer.Pattern != 255 && Layer.Pattern != TrackSlot.pattern && !patterns[TrackIndex][Layer.Pattern]->motion.empty()) return true;
+    return false;
+}
+
+void EngineHost::ExchangeLayer(Slot& TrackSlot, Slot::StackLayer& Layer) {
+    std::swap(TrackSlot.pattern, Layer.Pattern);
+    std::swap(TrackSlot.start, Layer.Start);
+    std::swap(TrackSlot.held, Layer.HeldNote);
+    std::swap(TrackSlot.weighed, Layer.Weighed);
+    std::swap(TrackSlot.went, Layer.Went);
+    std::swap(TrackSlot.keys_weighed, Layer.KeysWeighed);
+    std::swap(TrackSlot.keys_went, Layer.KeysWent);
+}
+
+void EngineHost::PlayStackedNotes(unsigned TrackIndex, Slot& TrackSlot, uint32_t AtTick, unsigned MainPattern, bool Sequenced) {
+    if (song_mode || TrackSlot.kind == EngineKind::Audio) return; // the song's clips are one pattern; an audio track plays one take
+    for (auto& Layer : TrackSlot.StackLayers) {
+        if (Layer.Pattern == 255 || Layer.Pattern == MainPattern) continue;
+        if (Sequenced && TrackSlot.freeze) wake(TrackSlot);
+        const uint32_t EditedTicks = TrackSlot.loop_ticks;
+        TrackSlot.loop_ticks = 0; // an editor's loop is the main pattern's
+        ExchangeLayer(TrackSlot, Layer);
+        PlayingLayer = true;
+        play_tick_notes(TrackIndex, TrackSlot, AtTick, TrackSlot.pattern, TrackSlot.start, Sequenced);
+        PlayingLayer = false;
+        ExchangeLayer(TrackSlot, Layer);
+        TrackSlot.loop_ticks = EditedTicks;
+    }
+}
+
+void EngineHost::FocusLayer(unsigned TrackIndex, Slot& TrackSlot, Slot::StackLayer& Layer) {
+    // A MIDI track's read-ahead got as far in both: it goes on from there, not from here again (play_ahead()).
+    const bool ReadAhead = TrackSlot.ahead_start == TrackSlot.start && TrackSlot.ahead_pattern == TrackSlot.pattern;
+    ExchangeLayer(TrackSlot, Layer);
+    if (ReadAhead) { TrackSlot.ahead_start = TrackSlot.start; TrackSlot.ahead_pattern = TrackSlot.pattern; }
+    drop_kept(TrackIndex); // the punches of the pattern that was the main one
+    patterns_now[TrackIndex].store(TrackSlot.pattern, std::memory_order_relaxed);
+    lead = TrackSlot.pattern;
+    follow_tempo();
+    plan_follow(TrackIndex);
+}
+
+void EngineHost::SetStack(unsigned TrackIndex, const PatternStack& Stack, uint32_t StartTick) {
+    auto& TrackSlot = slots[TrackIndex];
+    for (unsigned Place = 0; Place < MaximumStackedPatterns; ++Place) {
+        TrackSlot.StackLayers[Place] = {};
+        if (!Stack[Place]) continue;
+        TrackSlot.StackLayers[Place].Pattern = uint8_t(Stack[Place] - 1);
+        TrackSlot.StackLayers[Place].Start = StartTick;
+    }
+    TrackSlot.StackIsQueued = false;
+    PublishStack(TrackIndex);
+}
+
+// On its bar line: a pattern that plays already, the main one of the bar before among them, goes on where it is; a new
+// one (all of them, from the top or on a track that was silent) starts here.
+void EngineHost::StartQueuedStack(unsigned TrackIndex, Slot& TrackSlot) {
+    const auto Before = TrackSlot.StackLayers;
+    const bool AllAnew = TrackSlot.StackFromTheTop || TrackSlot.silent;
+    const PatternStack Wanted = TrackSlot.QueuedStack;
+    for (const auto& Playing : Before) // a pattern with Motion that leaves: what it moved goes back
+        if (Playing.Pattern != 255 && !StackContains(Wanted, Playing.Pattern) && !patterns[TrackIndex][Playing.Pattern]->motion.empty())
+            TrackSlot.MotionGoesBack = true;
+    SetStack(TrackIndex, Wanted, tick_now);
+    if (AllAnew) return;
+    for (auto& Layer : TrackSlot.StackLayers) {
+        if (Layer.Pattern == 255) continue;
+        if (Layer.Pattern == TrackSlot.pattern) {
+            Layer.Start = TrackSlot.start;
+            Layer.HeldNote = TrackSlot.held; TrackSlot.held = {};
+            Layer.Weighed = TrackSlot.weighed; Layer.Went = TrackSlot.went;
+            Layer.KeysWeighed = TrackSlot.keys_weighed; Layer.KeysWent = TrackSlot.keys_went;
+            continue;
+        }
+        for (const auto& Playing : Before) if (Playing.Pattern == Layer.Pattern) { Layer = Playing; break; }
+    }
+}
+
+void EngineHost::ChangeStack(unsigned TrackIndex, unsigned MainPattern, const PatternStack& Stack, bool FromTheTop) {
+    auto& TrackSlot = slots[TrackIndex];
+    if (!running || song_mode) { // stopped: at once; the song plays on, and the stack is there after it
+        apply({Command::Type::Pattern, uint8_t(TrackIndex), 0, 0, int16_t(MainPattern)});
+        SetStack(TrackIndex, Stack, 0);
+        return;
+    }
+    if (!FromTheTop && !TrackSlot.silent && MainPattern != TrackSlot.pattern)
+        for (auto& Layer : TrackSlot.StackLayers)
+            if (Layer.Pattern == MainPattern) { FocusLayer(TrackIndex, TrackSlot, Layer); PublishStack(TrackIndex); break; }
+    TrackSlot.off_queued = false;
+    FromTheTop |= TrackSlot.StackIsQueued && TrackSlot.StackFromTheTop; // one still waiting for its bar
+    TrackSlot.queued = FromTheTop || TrackSlot.silent || MainPattern != TrackSlot.pattern ? uint8_t(MainPattern) : uint8_t(255);
+    TrackSlot.QueuedStack = Stack;
+    TrackSlot.StackFromTheTop = FromTheTop;
+    TrackSlot.StackIsQueued = true;
 }
 
 // A MIDI track's negative DELAY: an instrument heard that much after its MIDI (one on a computer, played back over
@@ -3183,7 +3316,7 @@ void EngineHost::play_ahead(unsigned t, Slot& slot, bool seq) {
     slot.ahead_bar = slot.ahead_bar != UINT32_MAX && slot.ahead_bar <= tick_now ? UINT32_MAX : slot.ahead_bar;
     const uint32_t next_bar = (tick_now / bar + 1) * bar;
     uint32_t last = tick_now + lead;
-    if (song_mode || slot.chained || slot.off_queued || (scene_mute_set >> t & 1)) last = std::min(last, next_bar - 1); // off, or a scene's mute: nothing past its bar
+    if (song_mode || slot.chained || slot.off_queued || slot.StackIsQueued || (scene_mute_set >> t & 1)) last = std::min(last, next_bar - 1); // off, or a scene's mute: nothing past its bar
     if (slot.follow_do && slot.follow_at > tick_now) last = std::min(last, slot.follow_at - 1);
     // From where the read-ahead got to (the ticks before it were read already), the frames from this tick to it
     // counted at once and carried as they are, rounded once each tick.
@@ -3200,6 +3333,7 @@ void EngineHost::play_ahead(unsigned t, Slot& slot, bool seq) {
         }
         midi_shift = shift;
         play_tick_notes(t, slot, tk, queued ? slot.queued : slot.pattern, queued ? next_bar : slot.start, seq);
+        PlayStackedNotes(t, slot, tk, queued ? slot.queued : slot.pattern, seq);
         slot.ahead_next = tk + 1;
     }
     midi_shift = 0;

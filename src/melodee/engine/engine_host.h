@@ -275,6 +275,8 @@ public:
     uint32_t count_in_ticks() const { return count_rest.load(std::memory_order_relaxed); } // the count-in's ticks still to come
     uint32_t count_in_from() const { return count_from.load(std::memory_order_relaxed); }  // the tick the song starts on after it
     unsigned tempo_now() const { return tempo_shown.load(std::memory_order_relaxed); } // tenths of a BPM, as it plays
+    // Any thread: the patterns `TrackIndex` plays now besides pattern_of() (model/PatternStack.h); none while the song plays.
+    PatternStack StackedPatternsOf(unsigned TrackIndex) const { return UnpackStack(StacksNow[TrackIndex % track_count].load(std::memory_order_relaxed)); }
     unsigned pattern_of(unsigned track) const { return patterns_now[track % track_count].load(std::memory_order_relaxed); }
     // Roadmap P5: how many follow actions have come on a track, and the tracks a STOP left silent (a bit each).
     uint32_t follows_of(unsigned track) const { return follows_now[track % track_count].load(std::memory_order_relaxed); }
@@ -484,6 +486,19 @@ private:
         // A note with Slide or Tie, held into the next note of its pattern, which takes it over (key: as the
         // engine plays it; midi: as it went out). Its off, a sixteenth past that note, lets it go if none comes.
         struct Held { int16_t key = -1, midi = -1; bool glide = false; } held;
+        // Stacked patterns (model/PatternStack.h): each with its own start and what a pattern carries from note to note,
+        // traded with the slot's own while it plays (ExchangeLayer()). QueuedStack: the stack from the next bar on.
+        struct StackLayer {
+            uint8_t Pattern = 255; // none
+            uint32_t Start = 0;
+            Held HeldNote;
+            bool Weighed = false, Went = false;
+            std::array<uint64_t, 4> KeysWeighed {}, KeysWent {};
+        };
+        std::array<StackLayer, MaximumStackedPatterns> StackLayers {};
+        PatternStack QueuedStack {};
+        bool StackIsQueued = false, StackFromTheTop = false;
+        bool MotionGoesBack = false; // the patterns changed: Motion's lanes back to the track's own at the main one's next tick
         std::array<int16_t, max_params> base {}; // the track's own values; motion only borrows them
         std::array<std::array<int16_t, effect_params>, max_slots> fx_base {}; // and its effects'
         bool fx_moved = false;
@@ -604,6 +619,18 @@ private:
     void tick();       // plays whatever falls on this clock tick, then moves on
     void play_tick_notes(unsigned t, Slot& slot, uint32_t at_tick, unsigned pattern_index, uint32_t start, bool seq);
     void play_ahead(unsigned t, Slot& slot, bool seq);
+    // Stacked patterns: the layers' notes and lanes on tick `AtTick`, beside `MainPattern` (one that is the main pattern
+    // too plays once); a layer and the slot's own pattern traded; a layer made the main pattern where it is; the stack
+    // set at once, every layer from tick `StartTick`; the queued one on its bar; what plays, published.
+    void PlayStackedNotes(unsigned TrackIndex, Slot& TrackSlot, uint32_t AtTick, unsigned MainPattern, bool Sequenced);
+    static void ExchangeLayer(Slot& TrackSlot, Slot::StackLayer& Layer);
+    void FocusLayer(unsigned TrackIndex, Slot& TrackSlot, Slot::StackLayer& Layer);
+    void SetStack(unsigned TrackIndex, const PatternStack& Stack, uint32_t StartTick);
+    void StartQueuedStack(unsigned TrackIndex, Slot& TrackSlot);
+    void ChangeStack(unsigned TrackIndex, unsigned MainPattern, const PatternStack& Stack, bool FromTheTop);
+    void PublishStack(unsigned TrackIndex);
+    bool StackHasMotion(unsigned TrackIndex, const Slot& TrackSlot) const;
+    bool PlayingLayer = false; // play_tick_notes() is on a stacked pattern
     void restart_ahead(); // a new place (Play, Locate, MTC): every MIDI track's read-ahead from it (issue 59)
     int64_t midi_early(unsigned t) const; // a MIDI track's negative DELAY, frames
     int64_t midi_shift = 0;               // frames this tick's MIDI goes from its frame (play_ahead())
@@ -1167,6 +1194,7 @@ private:
     std::atomic<uint32_t> count_rest {0}, count_from {0};
     std::atomic<unsigned> tempo_shown {1200};
     std::array<std::atomic<unsigned>, track_count> patterns_now {};
+    std::array<std::atomic<uint64_t>, track_count> StacksNow {};
     std::atomic<bool> in_song {false};
     std::atomic<unsigned> bar_now {0};
     std::array<std::atomic<float>, track_count> meters {};

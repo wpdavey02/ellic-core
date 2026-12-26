@@ -88,6 +88,7 @@ inline KeygroupMove migrate_instrument_pads(Project& project, PatternBank& bank)
                 made.fx = kit.fx;
                 made.mods = kit.mods;
                 made.pattern = kit.pattern;
+                made.StackedPatterns = kit.StackedPatterns;
                 made.chain = kit.chain; made.chain_count = kit.chain_count; made.chain_at = kit.chain_at;
                 made.speed = kit.speed; made.direction = kit.direction;
                 made.midi_channel = 0; // the kit keeps its MIDI channel

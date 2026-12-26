@@ -6,6 +6,7 @@
 // Melodee's screens and its MPC shell.
 #include "melodee/engine/effects.h"
 #include "melodee/engine/channel_strip.h"
+#include "melodee/model/scene_links.h"
 #include "melodee/model/slice_banks.h"
 #include "melodee/model/slice_hits.h"
 #include "melodee/engine/macros.h"
@@ -10458,7 +10459,228 @@ void elektron_sequencing() {
     std::puts("elektron sequencing ok");
 }
 
+// Stacked patterns (model/PatternStack.h): a track's patterns sounding together, shown by a MIDI track's notes.
+void StackedPatterns() {
+    using Kind = MidiOutEvent::Kind;
+    struct Player {
+        std::unique_ptr<Project> PlayedProject = std::make_unique<Project>();
+        std::unique_ptr<PatternBank> Bank = std::make_unique<PatternBank>();
+        std::unique_ptr<EngineHost> Host = std::make_unique<EngineHost>();
+        std::vector<MidiOutEvent> Events;
+        std::vector<int32_t> Output = std::vector<int32_t>(256);
+        Player() {
+            auto& FirstTrack = PlayedProject->tracks[0];
+            load_sound(FirstTrack, EngineKind::Midi, 0);
+            FirstTrack.params[midi_track::Port] = midi_track::UsbC; FirstTrack.params[midi_track::Channel] = 1;
+            PlayedProject->tempo = 1200;
+            put(Bank->at[0][0], 0, 60, 100);                                              // P1: a bar, C4 on its first step
+            Bank->at[0][1].length = 3 * sixteenth_ticks; put(Bank->at[0][1], 0, 64, 100); // P2: three steps, E4
+            Bank->at[0][2].length = 5 * sixteenth_ticks; put(Bank->at[0][2], 0, 67, 100); // P3: five steps, G4
+        }
+        void Start(bool Song = false) {
+            Host->load(*PlayedProject, *Bank);
+            Host->set_audio_format(44100, 384);
+            Host->send({Command::Type::Play, 0, 0, 0, int16_t(Song)});
+        }
+        void RenderUntil(double Step) { // 5512.5 frames a step
+            while (Rendered < Step * 5512.5) {
+                Host->render(Output.data(), 128, 1);
+                Rendered += 128;
+                MidiOutEvent Event;
+                while (Host->take_midi(Event)) Events.push_back(Event);
+            }
+        }
+        std::vector<int> StepsOf(uint8_t Key) const { // the steps its notes start on
+            std::vector<int> Steps;
+            for (const auto& Event : Events) if (Event.kind == Kind::NoteOn && Event.a == Key) Steps.push_back(int(std::lround(double(Event.frame) / 5512.5)));
+            return Steps;
+        }
+        double Rendered = 0;
+    };
+    auto StackOf = [](std::initializer_list<unsigned> Patterns) { PatternStack Stack {}; for (auto PatternIndex : Patterns) AddToStack(Stack, PatternIndex); return Stack; };
+    using Steps = std::vector<int>;
+    {   // The stack alone: added once, taken out, packed and back; full at seven.
+        auto Stack = StackOf({1, 5, 127});
+        CHECK(StackedPatternCount(Stack) == 3 && StackContains(Stack, 127) && !StackContains(Stack, 0));
+        CHECK(AddToStack(Stack, 5) && StackedPatternCount(Stack) == 3 && UnpackStack(PackStack(Stack)) == Stack);
+        RemoveFromStack(Stack, 1);
+        CHECK(Stack == StackOf({5, 127}));
+        for (unsigned PatternIndex = 10; PatternIndex < 15; ++PatternIndex) CHECK(AddToStack(Stack, PatternIndex));
+        CHECK(!AddToStack(Stack, 20) && StackedPatternCount(Stack) == MaximumStackedPatterns);
+    }
+    {   // Saved with the track: all three from Play, each round its own length.
+        Player Playing;
+        Playing.PlayedProject->tracks[0].StackedPatterns = StackOf({1, 2});
+        Playing.Start();
+        Playing.RenderUntil(16.5);
+        CHECK(Playing.StepsOf(60) == (Steps {0, 16}) && Playing.StepsOf(64) == (Steps {0, 3, 6, 9, 12, 15}) && Playing.StepsOf(67) == (Steps {0, 5, 10, 15}));
+        CHECK(Playing.Host->pattern_of(0) == 0 && Playing.Host->StackedPatternsOf(0) == StackOf({1, 2}));
+        Playing.Host->send({Command::Type::Stop});
+        Playing.RenderUntil(17);
+        CHECK(Playing.Host->StackedPatternsOf(0) == StackOf({1, 2})); // there again at the next Play
+    }
+    {   // Added while playing: from the next bar, the ones playing not touched; taken out on a bar line too.
+        Player Playing;
+        std::swap(Playing.Bank->at[0][0], Playing.Bank->at[0][2]); // the main one of five steps: across bar lines
+        Playing.Start();
+        Playing.RenderUntil(4);
+        Playing.Host->send(StackCommand(0, 0, StackOf({1}), false));
+        Playing.RenderUntil(15);
+        CHECK(Playing.StepsOf(64).empty() && Playing.Host->StackedPatternsOf(0) == PatternStack {});
+        Playing.RenderUntil(24);
+        CHECK(Playing.StepsOf(64) == (Steps {16, 19, 22}) && Playing.StepsOf(67) == (Steps {0, 5, 10, 15, 20}));
+        Playing.Host->send(StackCommand(0, 0, {}, false));
+        Playing.RenderUntil(41.5);
+        CHECK(Playing.StepsOf(64) == (Steps {16, 19, 22, 25, 28, 31}) && Playing.StepsOf(67) == (Steps {0, 5, 10, 15, 20, 25, 30, 35, 40}));
+    }
+    {   // One of them made the main one: at once, and nothing heard of it.
+        Player Playing;
+        Playing.PlayedProject->tracks[0].StackedPatterns = StackOf({1, 2});
+        Playing.Start();
+        Playing.RenderUntil(7);
+        Playing.Host->send(StackCommand(0, 2, StackOf({1, 0}), false));
+        Playing.RenderUntil(7.2);
+        CHECK(Playing.Host->pattern_of(0) == 2 && Playing.Host->StackedPatternsOf(0) == StackOf({1, 0}));
+        Playing.RenderUntil(32.5);
+        CHECK(Playing.StepsOf(60) == (Steps {0, 16, 32}) && Playing.StepsOf(67) == (Steps {0, 5, 10, 15, 20, 25, 30}));
+        CHECK(Playing.StepsOf(64) == (Steps {0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30}));
+    }
+    {   // A new main pattern over the one playing, which goes on round its own length (a new take on top).
+        Player Playing;
+        std::swap(Playing.Bank->at[0][0], Playing.Bank->at[0][2]);
+        Playing.Start();
+        Playing.RenderUntil(4);
+        Playing.Host->send(StackCommand(0, 1, StackOf({0}), false));
+        Playing.RenderUntil(26);
+        CHECK(Playing.Host->pattern_of(0) == 1);
+        CHECK(Playing.StepsOf(67) == (Steps {0, 5, 10, 15, 20, 25}) && Playing.StepsOf(64) == (Steps {16, 19, 22, 25}));
+    }
+    {   // From the top (a sequence launched): every one of them starts on the bar line. A launch alone leaves the stack.
+        Player Playing;
+        Playing.PlayedProject->tracks[0].StackedPatterns = StackOf({1});
+        Playing.Start();
+        Playing.RenderUntil(4);
+        Playing.Host->send(StackCommand(0, 2, StackOf({1}), true));
+        Playing.RenderUntil(23);
+        CHECK(Playing.StepsOf(64) == (Steps {0, 3, 6, 9, 12, 15, 16, 19, 22}) && Playing.StepsOf(67) == (Steps {16, 21}));
+        Playing.Host->send({Command::Type::Pattern, 0, 0, 0, 0});
+        Playing.RenderUntil(33.5);
+        CHECK(Playing.StepsOf(60) == (Steps {0, 32}) && Playing.StepsOf(64).back() == 31);
+        // The main pattern among the stacked ones as well (a chain or a follow action came to it): it plays once.
+        Playing.Host->send({Command::Type::Pattern, 0, 0, 0, 1});
+        Playing.RenderUntil(49);
+        const auto Notes = Playing.StepsOf(64);
+        CHECK(std::count(Notes.begin(), Notes.end(), 48) == 1);
+        // Off: all of it silent from the bar line.
+        Playing.Host->send({Command::Type::Pattern, 0, 0, 0, -1});
+        Playing.RenderUntil(64.5);
+        const size_t Before = Playing.Events.size();
+        Playing.RenderUntil(80);
+        CHECK(Playing.Events.size() == Before);
+    }
+    {   // The song's clips play one pattern each.
+        Player Playing;
+        Playing.PlayedProject->tracks[0].StackedPatterns = StackOf({1});
+        Playing.PlayedProject->song.place({0, 0, 0, 4, false});
+        Playing.Start(true);
+        Playing.RenderUntil(17);
+        CHECK(Playing.StepsOf(60) == (Steps {0, 16}) && Playing.StepsOf(64).empty() && Playing.Host->StackedPatternsOf(0) == PatternStack {});
+    }
+    {   // A tie is between a pattern's own notes: a stacked pattern's note between them takes nothing over.
+        Player Playing;
+        Playing.Bank->at[0][0] = {};
+        put(Playing.Bank->at[0][0], 0, 60, 100, 1, step_tie); put(Playing.Bank->at[0][0], 2, 60, 100);
+        Playing.Bank->at[0][1] = {};
+        put(Playing.Bank->at[0][1], 1, 64, 100);
+        Playing.PlayedProject->tracks[0].StackedPatterns = StackOf({1});
+        Playing.Start();
+        Playing.RenderUntil(8);
+        CHECK(Playing.StepsOf(60) == (Steps {0}) && Playing.StepsOf(64) == (Steps {1}));
+    }
+    {   // Motion in a stacked pattern: the main one coming round leaves it; the pattern taken out, its lane goes back.
+        Player Playing;
+        synth(Playing.PlayedProject->tracks[0], 0);
+        auto& Main = Playing.Bank->at[0][0];
+        Main = {};
+        Main.length = 4 * sixteenth_ticks;
+        for (unsigned Step = 0; Step < 4; ++Step) put(Main, Step, 60, 100);
+        MotionPoint Point; Point.tick = 2 * sixteenth_ticks; Point.param = motion_level; Point.value = 0; // silent from step 2
+        Playing.Bank->at[0][1] = {};
+        Playing.Bank->at[0][1].write_motion(Point);
+        Playing.PlayedProject->tracks[0].StackedPatterns = StackOf({1});
+        Playing.Start();
+        tones_for(*Playing.Host, *Playing.PlayedProject);
+        auto LoudestFrom = [&](double From, double Until) {
+            Playing.RenderUntil(From);
+            int64_t Loudest = 0;
+            for (double Step = From; Step < Until; Step += 0.02) { Playing.RenderUntil(Step); for (auto Sample : Playing.Output) Loudest = std::max<int64_t>(Loudest, std::abs(int64_t(Sample))); }
+            return Loudest;
+        };
+        const int64_t Before = LoudestFrom(0.2, 1.8);
+        CHECK(Before > 1000000 && LoudestFrom(3, 14) < Before / 1000);
+        Playing.Host->send(StackCommand(0, 0, {}, false));
+        CHECK(LoudestFrom(16.5, 19.5) > Before / 2);
+    }
+}
+
+// What a sequence keeps of the stack, a copy of one, and the file.
+void StackedPatternsKept() {
+    auto KeptProject = std::make_unique<Project>();
+    auto Bank = std::make_unique<PatternBank>();
+    auto& First = KeptProject->tracks[0];
+    auto& Second = KeptProject->tracks[1];
+    First.engine = Second.engine = EngineKind::Sampler;
+    for (unsigned PatternIndex : {0u, 1u, 2u}) put(Bank->at[0][PatternIndex], 0, 40, 100);
+    AddToStack(First.StackedPatterns, 1); AddToStack(First.StackedPatterns, 2);
+    keep_pick(*KeptProject, 3, 1, 4, 0); // a pick on the second track: the first is kept as it is, its stack with it
+    CHECK(scene_target(First, 3) == 0 && First.SceneStacks[3] == First.StackedPatterns && Second.SceneStacks[3] == PatternStack {});
+    unsigned Scenes[2] {};
+    CHECK(scenes_keeping(First, 2, Scenes, 2) == 1 && Scenes[0] == 3);
+    keep_pick(*KeptProject, 5, 0, scene_stops, 0);
+    CHECK(First.SceneStacks[5] == PatternStack {});
+    std::vector<PatternCopy> Copies;
+    CHECK(copy_scene_links(*KeptProject, *Bank, 3, 4, Copies) == 0);
+    CHECK(Copies.size() == 4 && StackedPatternCount(First.SceneStacks[4]) == 2); // three of the first track's, one of the second's
+    std::array<bool, pattern_count> Filled {};
+    for (const auto& Copy : Copies) if (Copy.track == 0) { CHECK(Copy.into > 2 && !Filled[Copy.into]); Filled[Copy.into] = true; }
+    CHECK(Filled[unsigned(scene_target(First, 4))]);
+    for (auto Value : First.SceneStacks[4]) if (Value) CHECK(Filled[Value - 1u]);
+    auto Loaded = std::make_unique<Project>();
+    auto LoadedBank = std::make_unique<PatternBank>();
+    const auto Data = save_project(*KeptProject, *Bank);
+    CHECK(load_project(Data, *Loaded, *LoadedBank).empty());
+    CHECK(Loaded->tracks[0].StackedPatterns == First.StackedPatterns && Loaded->tracks[0].SceneStacks == First.SceneStacks);
+    CHECK(Loaded->tracks[1].SceneStacks == Second.SceneStacks);
+    forget_scene(*KeptProject, 3);
+    CHECK(First.SceneStacks[3] == PatternStack {});
+}
+
+// The Major Pairs layout, whatever the project's scale.
+void MajorPairsLayout() {
+    Project KeyProject;
+    KeyProject.root = 0; KeyProject.scale = 1; // C minor
+    Track Instrument;
+    Instrument.engine = EngineKind::Plugin; Instrument.layout = PadLayout::MajorPairs; Instrument.octave = 3;
+    const unsigned Rows[4][4] {{0, 1, 7, 8}, {2, 3, 9, 10}, {4, 5, 11, 12}, {6, 7, 13, 14}}; // from the bottom
+    const int Major[15] {48, 50, 52, 53, 55, 57, 59, 60, 62, 64, 65, 67, 69, 71, 72};
+    for (unsigned Pad = 0; Pad < 16; ++Pad) {
+        const unsigned Step = Rows[Pad / 4][Pad % 4];
+        CHECK(MajorPairsStep(Pad) == Step && pad_note(KeyProject, Instrument, Pad).key == Major[Step]);
+        CHECK(pad_note(KeyProject, Instrument, Pad).root == (Step % 7 == 0));
+    }
+    KeyProject.root = 7;
+    CHECK(pad_note(KeyProject, Instrument, 13).key == 48 + 7 + 12 && pad_note(KeyProject, Instrument, 12).key == 48 + 7 + 11); // G major: F# below the G
+    std::array<int, notes_per_step> Keys {};
+    KeyProject.root = 0;
+    Instrument.chord_type = 0;
+    CHECK(chord_notes(KeyProject, Instrument, 4, Keys) == 3 && Keys[0] == 52 && Keys[1] == 55 && Keys[2] == 59); // E, G, B
+    CHECK(std::string(layout_name(PadLayout::MajorPairs)) == "Major Pairs");
+}
+
 int main() {
+    StackedPatterns();
+    StackedPatternsKept();
+    MajorPairsLayout();
     elektron_sequencing();
     clock_960();
     slice_hit_notes();

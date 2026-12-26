@@ -183,7 +183,11 @@ struct Command {
         TrackDirection,
         // The sample browser's preview level moved: track, value = level 0..127 (100 as the file is). The audition
         // sounding now glides there; the next one takes the level its own Audition carries (pad.level).
-        AuditionLevel
+        AuditionLevel,
+        // Stacked patterns (StackCommand()): track, value = its main pattern, position and micros the patterns stacked on
+        // it (model/PatternStack.h PackStack()), index 1: all of them from the top. On the next bar while playing. One
+        // already playing goes on where it is, and one of them made the main one is so at once, with no break.
+        Stack
 
     };
     enum SubPart : uint16_t { SubLevel, SubPan, SubMute, SubSolo, SubSend0 }; // SubMix's index; SubSend0 + bus
@@ -214,6 +218,13 @@ struct Command {
     bool timed = false;
     uint32_t at = 0;
 };
+
+inline Command StackCommand(unsigned TrackIndex, unsigned MainPattern, const PatternStack& Stack, bool FromTheTop) {
+    Command Result {Command::Type::Stack, uint8_t(TrackIndex), 0, uint16_t(FromTheTop), int16_t(MainPattern % pattern_count)};
+    const uint64_t Packed = PackStack(Stack);
+    Result.position = uint32_t(Packed); Result.micros = uint32_t(Packed >> 32);
+    return Result;
+}
 
 inline Command zone_trim_command(unsigned track, const ZoneTrim& z) {
     Command c {Command::Type::ZoneTrim, uint8_t(track), uint8_t(int(z.tune) + 128), uint16_t(z.pad), int16_t(z.level)};

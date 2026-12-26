@@ -51,6 +51,7 @@ void print_project(Project& project, PatternBank& bank, unsigned track, unsigned
     tr.strip = Strip {}; // the mixer's strip stays live on a frozen track (docs/MIXER_PLAN.md decision 1): never printed
     tr.pattern = uint8_t(p);
     tr.chain = {}; tr.chain_count = 0; tr.chain_at = 0;
+    tr.StackedPatterns = {}; tr.SceneStacks = {}; // a print is one pattern
     tr.in_scene = {}; tr.scene_mutes = {}; tr.off = false; // which pattern it plays in each scene, muted or not: not part of its sound
     tr.last_note = plain.last_note; tr.last_pad = plain.last_pad;
     tr.fader_target = plain.fader_target; tr.fader_on = plain.fader_on; tr.fader_learned = plain.fader_learned; tr.fader_pin = plain.fader_pin;

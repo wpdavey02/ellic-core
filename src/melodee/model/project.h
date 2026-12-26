@@ -5,6 +5,7 @@
 #include "melodee/model/chop_slices.h"
 #include "melodee/model/compressor.h"
 #include "melodee/model/knob_fx.h"
+#include "melodee/model/PatternStack.h"
 #include "melodee/model/limits.h"
 #include "melodee/model/looper.h"
 #include "melodee/model/midi_config.h"
@@ -281,8 +282,9 @@ struct Scene {
 };
 
 // Drums: a drum plug-in's or drum machine's pads, as a kit's (model/scales.h pad_note()). Prog: each pad one chord
-// of the track's progression (model/progression.h). Files keep the number: new layouts go on the end.
-enum class PadLayout : uint8_t { Scale, Chromatic, Chords, Levels, Drums, Prog, Count };
+// of the track's progression (model/progression.h). MajorPairs: the root's major scale in pairs, up the left half of
+// the pads and on up the right (model/scales.h MajorPairsStep()). Files keep the number: new layouts go on the end.
+enum class PadLayout : uint8_t { Scale, Chromatic, Chords, Levels, Drums, Prog, MajorPairs, Count };
 
 constexpr unsigned max_chain = 8; // a track's pattern chain (seq-sheet2 B), patterns in the order played
 // A chained pattern in its last bar (`position` ticks into its `length`), when the next is queued for the bar line,
@@ -386,6 +388,9 @@ struct Track {
     // Its mute in each scene, a bit a scene (model/scene_links.h scene_muted): where a scene keeps a pattern or off
     // for the track, launching it sets the mixer mute to the bit. Kept with the track, as in_scene (SEQL v2).
     std::array<uint64_t, (pattern_count + 63) / 64> scene_mutes {};
+    // The patterns stacked on `pattern` now, and those each scene keeps with its pattern (model/PatternStack.h, STAK).
+    PatternStack StackedPatterns {};
+    std::array<PatternStack, pattern_count> SceneStacks {};
     bool off = false; // stopped by its scene or SEQ + STOP: its pattern does not play until a launch (SEQL)
     // Its colour (issue 69): 0 the one of its place (track n the nth track colour, ui/shades.h in a product), 1-16 a
     // track colour picked for it, as Scene::colour (TCOL). Kept with the track, so a move or copy takes it along.
